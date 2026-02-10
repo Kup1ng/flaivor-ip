@@ -1,24 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# --- helpers ---
 log() { echo "[*] $*"; }
 err() { echo "[!] $*" >&2; }
 
 require_root() {
   if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
-    err "Please run as root: sudo bash <(curl -fsSL ...)"
+    err "Please run as root: curl -fsSL ... | sudo bash"
     exit 1
   fi
 }
 
+# Read from terminal even when script stdin is a pipe
+prompt() {
+  local msg="$1"
+  local var
+  if [[ -t 0 ]]; then
+    read -r -p "$msg" var
+  else
+    read -r -p "$msg" var </dev/tty
+  fi
+  printf '%s' "$var"
+}
+
 valid_ipv4_or_cidr() {
   local ip="$1"
-  # Accept: a.b.c.d  OR  a.b.c.d/nn
   if [[ ! "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/([0-9]|[1-2][0-9]|3[0-2]))?$ ]]; then
     return 1
   fi
-  # Validate octets <= 255
   local base="${ip%%/*}"
   IFS='.' read -r o1 o2 o3 o4 <<<"$base"
   for o in "$o1" "$o2" "$o3" "$o4"; do
@@ -27,38 +36,36 @@ valid_ipv4_or_cidr() {
   return 0
 }
 
-# --- main ---
 require_root
 
 DEFAULT_IFACE="$(ip route | awk '/^default /{print $5; exit}' || true)"
 DEFAULT_IFACE="${DEFAULT_IFACE:-eth0}"
 
 echo "=== Add IP systemd service installer ==="
-read -r -p "Extra IP to add (e.g. 5.75.211.30 or 5.75.211.30/32): " EXTRA_IP
+
+EXTRA_IP="$(prompt "Extra IP to add (e.g. 5.75.211.30 or 5.75.211.30/32): ")"
+EXTRA_IP="${EXTRA_IP//[$'\r\n\t ']/}"  # trim whitespace
 
 if ! valid_ipv4_or_cidr "$EXTRA_IP"; then
-  err "Invalid IP format."
+  err "Invalid IP format: '$EXTRA_IP'"
   exit 1
 fi
 
-# If user provided no CIDR, default to /32 (common for floating/failover IPs)
 if [[ "$EXTRA_IP" != */* ]]; then
   EXTRA_IP="${EXTRA_IP}/32"
   log "No CIDR provided. Using: $EXTRA_IP"
 fi
 
-read -r -p "Network interface [${DEFAULT_IFACE}]: " IFACE
+IFACE="$(prompt "Network interface [${DEFAULT_IFACE}]: ")"
 IFACE="${IFACE:-$DEFAULT_IFACE}"
 
-# Validate interface exists
 if ! ip link show "$IFACE" >/dev/null 2>&1; then
   err "Interface '$IFACE' not found."
   exit 1
 fi
 
-read -r -p "Service name [add-extra-ip]: " SVC_NAME
+SVC_NAME="$(prompt "Service name [add-extra-ip]: ")"
 SVC_NAME="${SVC_NAME:-add-extra-ip}"
-# Normalize name
 SVC_NAME="${SVC_NAME// /-}"
 SVC_NAME="${SVC_NAME%.service}"
 
