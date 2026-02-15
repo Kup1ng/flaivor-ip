@@ -6,7 +6,7 @@ err() { echo "[!] $*" >&2; }
 
 require_root() {
   if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
-    err "Please run as root: curl -fsSL ... | sudo bash"
+    err "Please run as root (e.g. sudo bash install-addip-service.sh)"
     exit 1
   fi
 }
@@ -36,25 +36,60 @@ valid_ipv4_or_cidr() {
   return 0
 }
 
+# Parse comma-separated list -> newline list, trim spaces/tabs/newlines, drop empties
+parse_ip_list() {
+  local raw="$1"
+  raw="${raw//[$'\r\n\t ']/}"   # remove whitespace
+  raw="${raw%,}"               # strip trailing comma if any
+  raw="${raw#,}"               # strip leading comma if any
+  # turn commas into newlines
+  printf '%s' "$raw" | tr ',' '\n' | awk 'NF'
+}
+
 require_root
 
 DEFAULT_IFACE="$(ip route | awk '/^default /{print $5; exit}' || true)"
 DEFAULT_IFACE="${DEFAULT_IFACE:-eth0}"
 
-echo "=== Add IP systemd service installer ==="
+echo "=== Floating IP add/remove systemd service installer ==="
 
-EXTRA_IP="$(prompt "Extra IP to add (e.g. 5.75.211.30 or 5.75.211.30/32): ")"
-EXTRA_IP="${EXTRA_IP//[$'\r\n\t ']/}"  # trim whitespace
+ACTION="$(prompt "Action [add/remove] (default: add): ")"
+ACTION="${ACTION:-add}"
+ACTION="${ACTION,,}"  # to lowercase
 
-if ! valid_ipv4_or_cidr "$EXTRA_IP"; then
-  err "Invalid IP format: '$EXTRA_IP'"
+if [[ "$ACTION" != "add" && "$ACTION" != "remove" ]]; then
+  err "Invalid action: '$ACTION' (use add or remove)"
   exit 1
 fi
 
-if [[ "$EXTRA_IP" != */* ]]; then
-  EXTRA_IP="${EXTRA_IP}/32"
-  log "No CIDR provided. Using: $EXTRA_IP"
+RAW_IPS="$(prompt "IP(s) (comma-separated) (e.g. 5.75.211.30,5.75.212.224/32): ")"
+RAW_IPS="${RAW_IPS//[$'\r\n\t ']/}"
+
+if [[ -z "$RAW_IPS" ]]; then
+  err "No IPs provided."
+  exit 1
 fi
+
+mapfile -t IPS < <(parse_ip_list "$RAW_IPS")
+
+if [[ "${#IPS[@]}" -eq 0 ]]; then
+  err "No valid IP entries found."
+  exit 1
+fi
+
+# Validate + normalize CIDR
+NORMALIZED_IPS=()
+for ip in "${IPS[@]}"; do
+  if ! valid_ipv4_or_cidr "$ip"; then
+    err "Invalid IP format: '$ip'"
+    exit 1
+  fi
+
+  if [[ "$ip" != */* ]]; then
+    ip="${ip}/32"
+  fi
+  NORMALIZED_IPS+=("$ip")
+done
 
 IFACE="$(prompt "Network interface [${DEFAULT_IFACE}]: ")"
 IFACE="${IFACE:-$DEFAULT_IFACE}"
@@ -64,25 +99,42 @@ if ! ip link show "$IFACE" >/dev/null 2>&1; then
   exit 1
 fi
 
-SVC_NAME="$(prompt "Service name [add-extra-ip]: ")"
-SVC_NAME="${SVC_NAME:-add-extra-ip}"
+DEFAULT_SVC_NAME="floating-ip-${ACTION}"
+SVC_NAME="$(prompt "Service name [${DEFAULT_SVC_NAME}]: ")"
+SVC_NAME="${SVC_NAME:-$DEFAULT_SVC_NAME}"
 SVC_NAME="${SVC_NAME// /-}"
 SVC_NAME="${SVC_NAME%.service}"
 
 UNIT_PATH="/etc/systemd/system/${SVC_NAME}.service"
 
+# Build IP list as a single space-separated string for the service loop
+IP_LIST_STR="$(printf '%s ' "${NORMALIZED_IPS[@]}")"
+IP_LIST_STR="${IP_LIST_STR% }"
+
 log "Creating service: ${UNIT_PATH}"
+log "Action: ${ACTION}"
+log "Interface: ${IFACE}"
+log "IPs:"
+for ip in "${NORMALIZED_IPS[@]}"; do
+  echo "    - $ip"
+done
+
+# For remove, RemainAfterExit should be 'no' (makes more sense), but keeping it harmless either way.
+REMAIN="yes"
+if [[ "$ACTION" == "remove" ]]; then
+  REMAIN="no"
+fi
 
 cat > "$UNIT_PATH" <<EOF
 [Unit]
-Description=Add extra IP (${EXTRA_IP}) on ${IFACE} after network online
+Description=${ACTION^} floating IP(s) on ${IFACE}
 Wants=network-online.target
 After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/sbin/ip addr add ${EXTRA_IP} dev ${IFACE}
-RemainAfterExit=yes
+ExecStart=/bin/bash -lc 'set -euo pipefail; for ip in ${IP_LIST_STR}; do /usr/sbin/ip addr ${ACTION/add/add}/${ACTION/remove/del} "\$ip" dev ${IFACE}; done'
+RemainAfterExit=${REMAIN}
 
 [Install]
 WantedBy=multi-user.target
@@ -99,5 +151,5 @@ systemctl start "${SVC_NAME}.service"
 
 log "Done."
 log "Verify:"
-echo "    ip addr show dev ${IFACE} | grep -F '${EXTRA_IP%/*}'"
+echo "    ip addr show dev ${IFACE}"
 echo "    journalctl -u ${SVC_NAME}.service -b --no-pager"
