@@ -119,9 +119,11 @@ for ip in "${NORMALIZED_IPS[@]}"; do
   echo "    - $ip"
 done
 
-# For remove, RemainAfterExit should be 'no' (makes more sense), but keeping it harmless either way.
+# Decide ip(8) subcommand and RemainAfterExit based on action
+IP_CMD="add"
 REMAIN="yes"
 if [[ "$ACTION" == "remove" ]]; then
+  IP_CMD="del"
   REMAIN="no"
 fi
 
@@ -133,7 +135,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash -lc 'set -euo pipefail; for ip in ${IP_LIST_STR}; do /usr/sbin/ip addr ${ACTION/add/add}/${ACTION/remove/del} "\$ip" dev ${IFACE}; done'
+ExecStart=/bin/bash -lc 'set -euo pipefail; for ip in ${IP_LIST_STR}; do /usr/sbin/ip addr ${IP_CMD} "\$ip" dev ${IFACE}; done'
 RemainAfterExit=${REMAIN}
 
 [Install]
